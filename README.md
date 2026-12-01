@@ -140,7 +140,7 @@ completed response files. There is no inbound HTTP listener.
 Large game-to-UI updates use a separate bounded transport to avoid snapshot
 disconnects when a large inventory is opened or the run starts. The generated
 addon adds a server UI adapter and prefixes compiled Panorama script resources
-with a client receiver. Large events travel in 512-byte JSON fragments; smaller
+with a client receiver. Large events travel in 256-byte JSON fragments; smaller
 events and fragments are paced across frames. The receiver reconstructs the
 original event before invoking the map's UI callbacks. Inventory entries are
 not trimmed, and this transport does not modify backend account data.
@@ -148,6 +148,20 @@ Transfers for different panels are interleaved so a large relic inventory does
 not block world-scroll updates. Repeated full-state inventory notifications
 that have not started sending are merged into the newest pending snapshot.
 Events reporting individual actions or rewards are not merged.
+
+The client retains only explicitly listed full-state inventory snapshots for
+up to two minutes, with a 16 MiB serialized-data bound. If an inventory panel
+subscribes after its transfer finishes, the latest snapshot is replayed after
+the panel mounts. Actions and rewards are not replayed. Host-session tokens
+separate transfer IDs, and a new session clears the client's previous buffers.
+
+The host console reports `receiver ready`, `sent`, `receiving`, and `received`
+with the session's player index and event name. `received` means a client
+reconstructed the event; `listeners=0` means no panel was subscribed yet.
+`replayed to late subscriber` records later delivery from the inventory cache.
+Client validation failures report a short reason to the host. These diagnostic
+receipts do not cause backend requests or automatic retransmission, and contain
+no inventory contents, account identifiers, or HTTP credentials.
 
 This changes the generated addon files. After updating to this release, the host
 must rebuild by restarting the launcher, and joining players must run Prepare

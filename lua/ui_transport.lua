@@ -1,11 +1,12 @@
 -- Bounded delivery of custom UI events. SPDX-License-Identifier: MIT
 local Transport = {}
-local state = { queues = {}, order = {}, sequence = 0, queued = 0 }
+local state = { queues = {}, order = {}, sequence = 0, queued = 0, reports = {}, ready = {} }
 local output = print_Engine or print
 local MAX_EVENT = 4 * 1024 * 1024
 local MAX_QUEUE = 32 * 1024 * 1024
 local SMALL_EVENT = 2048
-local CHUNK = 512
+local CHUNK = 256
+local clock = RealTime or Time or os.clock
 local snapshots = {
     GetPlayerRelicData_feedback = true,
     GetPlayerSkillCoreData_feedback = true,
@@ -64,6 +65,59 @@ end
 
 local function valid_player(player)
     return player ~= nil and (not player.IsNull or not player:IsNull())
+end
+
+local function player_id(player)
+    if player and type(player.GetPlayerID) == 'function' then return player:GetPlayerID() end
+end
+
+local function receipt_log(record, phase, detail)
+    output('[AGHS_UI] ' .. phase .. ' player=' .. tostring(record.player_id or '?')
+        .. ' event=' .. record.name .. ' id=' .. record.id .. (detail or ''))
+end
+
+function Transport.receive_report(_, data)
+    if type(data) ~= 'table' or tonumber(data.version) ~= 2 then return end
+    local pid = tonumber(data.PlayerID)
+    if not pid or pid < 0 or pid > 63 or pid ~= math.floor(pid) then return end
+    if data.phase == 'ready' then
+        if not state.ready[pid] then
+            state.ready[pid] = true
+            output('[AGHS_UI] receiver ready player=' .. pid .. ' version=2')
+        end
+        return
+    end
+    local record = type(data.id) == 'string' and state.reports[data.id]
+    if not record or record.player_id ~= pid or record.name ~= data.event then return end
+    if data.phase == 'receiving' and not record.receiving then
+        record.receiving = true
+        receipt_log(record, 'receiving')
+    elseif data.phase == 'complete' and not record.complete then
+        record.complete = true
+        local listeners = tonumber(data.listeners) or 0
+        receipt_log(record, 'received', ' listeners=' .. math.max(0, math.min(10000, listeners)))
+    elseif data.phase == 'replayed' and not record.replayed then
+        record.replayed = true
+        receipt_log(record, 'replayed to late subscriber')
+    elseif data.phase == 'invalid' and not record.invalid then
+        record.invalid = true
+        local reason = tostring(data.reason):match('^[a-z_]+$') and data.reason or 'unknown'
+        receipt_log(record, 'client rejected transfer', ' reason=' .. reason)
+    end
+end
+
+local function prune_reports()
+    local now, count, oldest_id, oldest = clock(), 0
+    for id, record in pairs(state.reports) do
+        if record.expires < now then
+            if not record.complete then receipt_log(record, 'no client receipt observed') end
+            state.reports[id] = nil
+        else
+            count = count + 1
+            if not oldest or record.expires < oldest then oldest_id, oldest = id, record.expires end
+        end
+    end
+    if count >= 256 then state.reports[oldest_id] = nil end
 end
 
 local function queue_for(player)
@@ -127,7 +181,8 @@ function Transport.send(player, name, data)
         entry.id = state.boot .. '_' .. string.format('%x', state.sequence)
         entry.total = math.ceil(#text / CHUNK)
         entry.snapshot = nil
-        output('[AGHS_UI] chunking ' .. tostring(name) .. ' bytes=' .. #text .. ' parts=' .. entry.total)
+        output('[AGHS_UI] chunking ' .. tostring(name) .. ' bytes=' .. #text .. ' parts=' .. entry.total
+            .. ' player=' .. tostring(player_id(player) or '?') .. ' id=' .. entry.id)
     end
     if replacing then
         topic.entries[topic.last] = entry
@@ -160,10 +215,16 @@ function Transport.pump()
                     skipped = skipped + 1
                     if skipped >= #queue.order then break end
                 elseif entry.id then
+                    if entry.offset == 1 then
+                        prune_reports()
+                        state.reports[entry.id] = {id=entry.id, name=entry.name,
+                            player_id=player_id(player), expires=clock()+180}
+                    end
                     local part = math.floor((entry.offset - 1) / CHUNK) + 1
                     state.send(state.manager, player, 'ahb_ui_fragment', {
                         id = entry.id, event = entry.name, part = part, total = entry.total,
-                        bytes = entry.bytes, hex = hex(entry.text:sub(entry.offset, entry.offset + CHUNK - 1))
+                        bytes = entry.bytes, chunk = CHUNK,
+                        hex = hex(entry.text:sub(entry.offset, entry.offset + CHUNK - 1))
                     })
                     entry.offset = entry.offset + CHUNK
                     allowance, remaining = allowance - cost, remaining - cost
@@ -179,6 +240,9 @@ function Transport.pump()
                 end
             end
             if finished then
+                if entry.id and valid_player(player) and state.reports[entry.id] then
+                    receipt_log(state.reports[entry.id], 'sent')
+                end
                 state.queued = state.queued - entry.bytes * 2 - 512
                 topic.entries[topic.first] = nil
                 topic.first = topic.first + 1
@@ -209,7 +273,18 @@ function Transport.install()
     local manager = CustomGameEventManager
     if not manager then return end
     state.manager, state.send = manager, manager.Send_ServerToPlayer
-    state.boot = 'u' .. string.format('%x', math.floor((RealTime or Time)() * 1000000))
+    local config
+    if type(LoadKeyValues) == 'function' then
+        local ok, value = pcall(LoadKeyValues, 'scripts/aghs_http_bridge.txt')
+        if ok and type(value) == 'table' then config = value end
+    end
+    if config and type(config.token) == 'string' and #config.token == 32
+            and not config.token:find('[^0-9a-f]') then
+        state.boot = 'u' .. config.token
+    else
+        state.boot = 'u' .. string.format('%x', math.floor(clock() * 1000000))
+    end
+    manager:RegisterListener('ahb_ui_report', Transport.receive_report)
     local facade = {}
     setmetatable(facade, { __index = function(_, key)
         local value = manager[key]

@@ -91,8 +91,11 @@ players have identical generated VPKs.
 
 This is separate from AHB/1 HTTP forwarding. The `ahb_ui_fragment` custom event
 has an ID, original event name, one-based part number, total part count, raw byte
-length, and a hexadecimal UTF-8 JSON fragment. Each fragment represents at most
-512 raw bytes; a complete event is limited to 4 MiB. The Lua sender keeps numeric
+length, `chunk` size, and a hexadecimal UTF-8 JSON fragment. Each new fragment
+represents at most 256 raw bytes; a complete event is limited to 4 MiB. The
+receiver also accepts older 512-byte frames that omit `chunk`. New host IDs
+include the random host-session token, rather than relying on a game-time boot
+identifier. The Lua sender keeps numeric
 table keys as JSON object keys to match native event-table handling.
 
 The sender paces events per player and globally. The Panorama receiver validates
@@ -105,3 +108,18 @@ Each player has separate FIFO queues by event name, visited in round-robin
 order. Explicitly listed full-state snapshot events can replace their latest
 not-yet-started queued snapshot. In-flight messages remain complete, with one
 pending copy retained for contexts that subscribed after a transfer began.
+
+For explicitly listed inventory snapshot events, the client retains the latest
+serialized state for up to 120 seconds, within a total 16 MiB cache. A late
+subscription schedules replay after Subscribe returns. A live update cancels
+an older pending replay, and Unsubscribe cancels that listener's replay. Actions
+and rewards are not cached. A different host-session prefix clears buffers and
+cached snapshots.
+
+Client-to-server `ahb_ui_report` diagnostics include protocol `version=2`, a
+`phase`, and, when applicable, the transfer ID, event name, listener count or
+fixed validation reason. The engine supplies PlayerID. The server accepts
+transfer reports only for the recorded recipient and event. Phases are `ready`,
+`receiving`, `complete`, `replayed`, and `invalid`. Reports do not contain payload
+contents and do not trigger backend requests or automatic retries. A complete
+receipt confirms reconstruction, rather than proving a panel rendered.
